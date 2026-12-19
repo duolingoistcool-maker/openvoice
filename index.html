@@ -113,6 +113,93 @@ function stripThink(buf) {
 // ---------- Modell laden ----------
 function fmtMB(b) { return (b / 1048576).toFixed(0) + " MB"; }
 
+// ---------- Robuster Download in kleinen Stücken ----------
+// Safari bricht große Downloads in einem Stück gern ab ("Load failed").
+// Darum wird die große Modelldatei in 16-MB-Teilen geladen. Jedes Teil wird bei Fehlern
+// bis zu 8x wiederholt und im Browser gespeichert: nach einem Abbruch geht es dort weiter.
+// BEGIN-CHUNK
+const CHUNK = 16 * 1024 * 1024;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+async function getTotalSize(url, f) {
+  for (let a = 1; a <= 4; a++) {
+    try {
+      const r = await f(url, { headers: { Range: "bytes=0-0" } });
+      if (r.status === 206) {
+        const cr = r.headers.get("Content-Range");
+        await r.arrayBuffer();
+        if (cr && cr.includes("/")) { const n = parseInt(cr.split("/")[1], 10); if (n > 0) return n; }
+        const h = await f(url, { method: "HEAD" });
+        const n = parseInt(h.headers.get("Content-Length") || "0", 10);
+        return n > 0 ? n : 0;
+      }
+      if (r.body) r.body.cancel();
+      return 0; // Server kennt kein Range
+    } catch (e) { await sleep(800 * a); }
+  }
+  return 0;
+}
+
+async function chunkedFetch(url, ctx) {
+  const f = ctx.fetch, cache = ctx.cache, chunk = ctx.chunk || CHUNK, wait = ctx.sleep || sleep;
+  const total = await getTotalSize(url, f);
+  if (!total) return null; // dann normal laden
+  const n = Math.ceil(total / chunk);
+  const parts = [];
+  let done = 0;
+  for (let i = 0; i < n; i++) {
+    const start = i * chunk, end = Math.min(total, start + chunk) - 1, want = end - start + 1;
+    const key = "https://ov-chunk.invalid/" + encodeURIComponent(url) + "/" + chunk + "/" + i;
+    let blob = null;
+    if (cache) {
+      try { const m = await cache.match(key); if (m) { const b = await m.blob(); if (b.size === want) blob = b; } } catch (e) {}
+    }
+    for (let a = 1; !blob && a <= 8; a++) {
+      try {
+        const r = await f(url, { headers: { Range: "bytes=" + start + "-" + end } });
+        if (r.status !== 206) throw new Error("HTTP " + r.status);
+        const b = await r.blob();
+        if (b.size !== want) throw new Error("Antwort zu kurz");
+        blob = b;
+        if (cache) { try { await cache.put(key, new Response(b)); } catch (e) {} }
+      } catch (e) { blob = null; await wait(Math.min(8000, 800 * a)); }
+    }
+    if (!blob) throw new Error("Download bei " + Math.round(start / 1048576) + " MB fehlgeschlagen (Netzwerk)");
+    parts.push(blob);
+    done += blob.size;
+    if (ctx.onProgress) ctx.onProgress(done, total);
+  }
+  return new Response(new Blob(parts), { status: 200, headers: { "Content-Length": String(total), "Content-Type": "application/octet-stream" } });
+}
+// END-CHUNK
+
+const origFetch = window.fetch.bind(window);
+const dlFiles = {};
+function updateBar() {
+  let l = 0, t = 0;
+  for (const k in dlFiles) { l += dlFiles[k].loaded; t += dlFiles[k].total; }
+  if (!t) return;
+  barFill.style.width = (100 * l / t).toFixed(1) + "%";
+  setStatus("Lade Modell: " + fmtMB(l) + " / " + fmtMB(t));
+}
+function installFetchPatch() {
+  if (window.__ovPatched) return;
+  window.__ovPatched = true;
+  window.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : (input && input.url) || String(input);
+    const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+    if (method === "GET" && /huggingface\.co\/.+\.onnx_data/.test(url)) {
+      const cache = ("caches" in window) ? await caches.open("ov-chunks-v1") : null;
+      const res = await chunkedFetch(url, {
+        fetch: origFetch, cache,
+        onProgress: (l, t) => { dlFiles[url] = { loaded: l, total: t }; updateBar(); },
+      });
+      if (res) return res;
+    }
+    return origFetch(input, init);
+  };
+}
+
 async function loadModel() {
   loadBtn.disabled = true; modelSel.disabled = true; unlockSpeech();
   try {
@@ -122,17 +209,16 @@ async function loadModel() {
     const dtype = adapter.features.has("shader-f16") ? "q4f16" : "q4";
 
     setStatus("Lade Bibliothek ...");
+    installFetchPatch();
     T = await import(TRANSFORMERS_URL);
+    try { if (T.env && "fetch" in T.env) T.env.fetch = window.fetch; } catch (e) {}
 
-    const files = {};
     bar.style.display = "block";
     const progress = (e) => {
       if (e.status === "progress" && e.total) {
-        files[e.file] = { loaded: e.loaded, total: e.total };
-        let l = 0, t = 0;
-        for (const k in files) { l += files[k].loaded; t += files[k].total; }
-        barFill.style.width = (100 * l / t).toFixed(1) + "%";
-        setStatus("Lade Modell: " + fmtMB(l) + " / " + fmtMB(t));
+        if (/\.onnx_data/.test(e.file || "")) return; // große Datei meldet der Stück-Download selbst
+        dlFiles[e.file] = { loaded: e.loaded, total: e.total };
+        updateBar();
       } else if (e.status === "ready") {
         setStatus("Starte Modell ...");
       }
@@ -156,14 +242,16 @@ async function loadModel() {
     await generator([{ role: "user", content: "Hallo" }], { max_new_tokens: 2, do_sample: false, tokenizer_encode_kwargs: { enable_thinking: false } });
 
     bar.style.display = "none";
+    try { await caches.delete("ov-chunks-v1"); } catch (e) {} // Zwischenspeicher der Download-Stücke aufräumen
     setStatus("Bereit (" + dtype + ", WebGPU)");
     input.disabled = false; sendBtn.disabled = false;
     addMsg("Bereit. Schreib etwas!", "info");
     input.focus();
   } catch (e) {
     bar.style.display = "none";
-    setStatus("Fehler: " + (e && e.message ? e.message : e), true);
-    addMsg("Laden fehlgeschlagen: " + (e && e.message ? e.message : e), "info err");
+    const why = (e && e.name ? e.name + ": " : "") + (e && e.message ? e.message : e);
+    setStatus("Fehler: " + why, true);
+    addMsg("Laden fehlgeschlagen: " + why + "\nTippe nochmal auf „Modell laden“, es geht dort weiter, wo es aufgehört hat.", "info err");
     loadBtn.disabled = false; modelSel.disabled = false;
   }
 }
