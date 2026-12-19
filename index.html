@@ -34,8 +34,8 @@
 <header>
   <h1>OPENVOICE</h1>
   <select id="model" aria-label="Modell">
-    <option value="onnx-community/LFM3-1.7B-ONNX">LFM3-1.7B (offiziell)</option>
     <option value="daveycodez/LFM3-1.7B-Web">LFM3-1.7B Web (kleiner, für iPhone)</option>
+    <option value="onnx-community/LFM3-1.7B-ONNX">LFM3-1.7B (offiziell)</option>
   </select>
   <button id="load">Modell laden</button>
 </header>
@@ -66,7 +66,7 @@ const $ = (id) => document.getElementById(id);
 const chat = $("chat"), statusEl = $("status"), bar = $("bar"), barFill = bar.firstElementChild;
 const loadBtn = $("load"), sendBtn = $("send"), stopBtn = $("stop"), input = $("input"), modelSel = $("model"), speakChk = $("speak");
 
-let T = null, generator = null, busy = false, stopper = null;
+let T = null, generator = null, busy = false, stopper = null, wake = null;
 const history = [];
 
 function addMsg(text, cls) {
@@ -137,8 +137,19 @@ async function loadModel() {
         setStatus("Starte Modell ...");
       }
     };
-    setStatus("Lade Modell ...");
-    generator = await T.pipeline("text-generation", modelSel.value, { dtype, device: "webgpu", progress_callback: progress });
+    // Bildschirm wach halten: iOS bricht Downloads ab, wenn das Display ausgeht
+    try { wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        setStatus("Lade Modell ..." + (attempt > 1 ? " (Versuch " + attempt + "/3)" : ""));
+        generator = await T.pipeline("text-generation", modelSel.value, { dtype, device: "webgpu", progress_callback: progress });
+        break;
+      } catch (err) {
+        if (attempt === 3) throw err;
+        setStatus("Verbindung abgebrochen, neuer Versuch ...", true);
+        await new Promise(r => setTimeout(r, 1500));
+      }
+    }
 
     // Warmup: der erste Aufruf kompiliert die Shader
     setStatus("Warmup ...");
