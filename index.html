@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OPENVOICE</title>
+<style>
+  :root { --bg:#0f1115; --panel:#1a1d24; --text:#e8eaf0; --muted:#8b91a0; --accent:#4f8cff; --user:#243b6b; --ai:#232733; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; background:var(--bg); color:var(--text); font:16px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display:flex; flex-direction:column; padding-top:env(safe-area-inset-top); }
+  header { padding:10px 12px; background:var(--panel); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0 auto 0 0; }
+  select, button, textarea { font:inherit; color:var(--text); background:#2a2f3b; border:0; border-radius:10px; padding:10px 12px; }
+  button { background:var(--accent); font-weight:600; }
+  button.ghost { background:#2a2f3b; font-weight:400; }
+  button:disabled { opacity:.45; }
+  #status { padding:6px 12px; color:var(--muted); font-size:13px; min-height:28px; }
+  #bar { height:4px; background:#2a2f3b; display:none; }
+  #bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .2s; }
+  #chat { flex:1; overflow-y:auto; padding:12px; display:flex; flex-direction:column; gap:10px; -webkit-overflow-scrolling:touch; }
+  .msg { max-width:88%; padding:10px 13px; border-radius:16px; white-space:pre-wrap; word-break:break-word; }
+  .user { align-self:flex-end; background:var(--user); border-bottom-right-radius:4px; }
+  .ai { align-self:flex-start; background:var(--ai); border-bottom-left-radius:4px; }
+  .info { align-self:center; color:var(--muted); font-size:14px; text-align:center; }
+  .err { color:var(--err); }
+  footer { padding:10px 12px calc(10px + env(safe-area-inset-bottom)); background:var(--panel); display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; }
+  textarea { flex:1 1 140px; min-width:0; min-height:44px; resize:none; max-height:120px; overflow-y:auto; }
+  label.chk { order:-1; width:100%; display:flex; align-items:center; gap:6px; font-size:14px; color:var(--muted); }
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <h1>OPENVOICE</h1>
+  <select id="model" aria-label="Modell">
+    <option value="onnx-community/LFM3-1.7B-ONNX">LFM3-1.7B (offiziell)</option>
+    <option value="daveycodez/LFM3-1.7B-Web">LFM3-1.7B Web (kleiner, für iPhone)</option>
+  </select>
+  <button id="load">Modell laden</button>
+</header>
+<div id="bar"><i></i></div>
+<div id="status">Tippe auf „Modell laden“ (einmalig ca. 1 GB, danach gespeichert).</div>
+<main id="chat">
+  <div class="msg info">Die KI läuft komplett auf deinem Handy (WebGPU). Antworten werden ohne Nachdenken-Modus erzeugt und vorgelesen.</div>
+</main>
+<footer>
+  <label class="chk"><input type="checkbox" id="speak" checked> Sprechen</label>
+  <textarea id="input" rows="1" placeholder="Schreib etwas ..." disabled></textarea>
+  <button id="send" disabled>Senden</button>
+  <button id="stop" class="ghost" disabled>Stopp</button>
+</footer>
+
+<script type="module">
+// ---------- Einstellungen (Geschwindigkeit) ----------
+const MAX_NEW_TOKENS = 120;      // kurze Antworten = schnell
+const HISTORY_TURNS = 3;         // kurzer Kontext = schneller
+const REPETITION_PENALTY = 1.1;  // von Liquid AI empfohlen
+const SYSTEM_PROMPT =
+  "Du bist ein hilfreicher Sprachassistent. Antworte immer auf Deutsch, direkt und kurz in 1 bis 3 Sätzen. " +
+  "Kein Markdown, keine Listen, keine Emojis, weil deine Antwort vorgelesen wird.";
+const TRANSFORMERS_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+// -----------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+const chat = $("chat"), statusEl = $("status"), bar = $("bar"), barFill = bar.firstElementChild;
+const loadBtn = $("load"), sendBtn = $("send"), stopBtn = $("stop"), input = $("input"), modelSel = $("model"), speakChk = $("speak");
+
+let T = null, generator = null, busy = false, stopper = null;
+const history = [];
+
+function addMsg(text, cls) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.textContent = text;
+  chat.appendChild(d);
+  chat.scrollTop = chat.scrollHeight;
+  return d;
+}
+function setStatus(t, isErr = false) { statusEl.textContent = t; statusEl.classList.toggle("err", isErr); }
+
+// ---------- Sprachausgabe (Browser-Stimme, de-DE) ----------
+let voice = null;
+function pickVoice() {
+  const vs = speechSynthesis.getVoices();
+  voice = vs.find(v => v.lang === "de-DE" && /google|anna|petra|markus|katja|conrad|female|weiblich/i.test(v.name))
+       || vs.find(v => v.lang === "de-DE") || vs.find(v => v.lang && v.lang.startsWith("de")) || null;
+}
+if ("speechSynthesis" in window) { pickVoice(); speechSynthesis.addEventListener("voiceschanged", pickVoice); }
+function unlockSpeech() { // iOS/Android: erstes speak() muss aus einem Tippen kommen
+  try { speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch (e) {}
+}
+function cleanForTts(t) {
+  return t.replace(/[*#_`~>|]/g, "").replace(/[\u{10000}-\u{10FFFF}]/gu, "").replace(/\s+/g, " ").trim();
+}
+function say(text) {
+  if (!speakChk.checked || !("speechSynthesis" in window)) return;
+  const s = cleanForTts(text);
+  if (!s) return;
+  const u = new SpeechSynthesisUtterance(s);
+  u.lang = "de-DE"; if (voice) u.voice = voice; u.rate = 1.1;
+  speechSynthesis.speak(u);
+}
+
+// ---------- Denk-Blöcke entfernen ----------
+function stripThink(buf) {
+  buf = buf.replace(/<think>[\s\S]*?<\/think>/g, "");
+  const i = buf.indexOf("<think>");
+  if (i !== -1) return buf.slice(0, i);
+  return buf.replace(/<\/think>/g, "");
+}
+
+// ---------- Modell laden ----------
+function fmtMB(b) { return (b / 1048576).toFixed(0) + " MB"; }
+
+async function loadModel() {
+  loadBtn.disabled = true; modelSel.disabled = true; unlockSpeech();
+  try {
+    if (!navigator.gpu) throw new Error("Dieser Browser hat kein WebGPU. Nutze Chrome (Android) oder Safari ab iOS 26.");
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("Keine WebGPU-Grafik gefunden.");
+    const dtype = adapter.features.has("shader-f16") ? "q4f16" : "q4";
+
+    setStatus("Lade Bibliothek ...");
+    T = await import(TRANSFORMERS_URL);
+
+    const files = {};
+    bar.style.display = "block";
+    const progress = (e) => {
+      if (e.status === "progress" && e.total) {
+        files[e.file] = { loaded: e.loaded, total: e.total };
+        let l = 0, t = 0;
+        for (const k in files) { l += files[k].loaded; t += files[k].total; }
+        barFill.style.width = (100 * l / t).toFixed(1) + "%";
+        setStatus("Lade Modell: " + fmtMB(l) + " / " + fmtMB(t));
+      } else if (e.status === "ready") {
+        setStatus("Starte Modell ...");
+      }
+    };
+    setStatus("Lade Modell ...");
+    generator = await T.pipeline("text-generation", modelSel.value, { dtype, device: "webgpu", progress_callback: progress });
+
+    // Warmup: der erste Aufruf kompiliert die Shader
+    setStatus("Warmup ...");
+    await generator([{ role: "user", content: "Hallo" }], { max_new_tokens: 2, do_sample: false, tokenizer_encode_kwargs: { enable_thinking: false } });
+
+    bar.style.display = "none";
+    setStatus("Bereit (" + dtype + ", WebGPU)");
+    input.disabled = false; sendBtn.disabled = false;
+    addMsg("Bereit. Schreib etwas!", "info");
+    input.focus();
+  } catch (e) {
+    bar.style.display = "none";
+    setStatus("Fehler: " + (e && e.message ? e.message : e), true);
+    addMsg("Laden fehlgeschlagen: " + (e && e.message ? e.message : e), "info err");
+    loadBtn.disabled = false; modelSel.disabled = false;
+  }
+}
+
+// ---------- Chat ----------
+async function send() {
+  const text = input.value.trim();
+  if (!text || busy || !generator) return;
+  input.value = ""; input.style.height = "auto";
+  busy = true; sendBtn.disabled = true; stopBtn.disabled = false; unlockSpeech();
+  addMsg(text, "user");
+  const bubble = addMsg("…", "ai");
+  setStatus("Antwortet ...");
+
+  const messages = [{ role: "system", content: SYSTEM_PROMPT }, ...history.slice(-HISTORY_TURNS * 2), { role: "user", content: text }];
+  let raw = "", shown = 0, spoken = 0;
+  stopper = T.InterruptableStoppingCriteria ? new T.InterruptableStoppingCriteria() : null;
+
+  const onText = (piece) => {
+    raw += piece;
+    const visible = stripThink(raw);
+    if (visible.length > shown) { bubble.textContent = visible; shown = visible.length; chat.scrollTop = chat.scrollHeight; }
+    const pending = visible.slice(spoken);
+    const parts = pending.split(/(?<=[.!?:;\n])\s+/);
+    if (parts.length > 1) {
+      for (let i = 0; i < parts.length - 1; i++) say(parts[i]);
+      spoken = visible.length - parts[parts.length - 1].length;
+    }
+  };
+
+  try {
+    const streamer = new T.TextStreamer(generator.tokenizer, { skip_prompt: true, skip_special_tokens: true, callback_function: onText });
+    const opts = {
+      max_new_tokens: MAX_NEW_TOKENS, do_sample: false, repetition_penalty: REPETITION_PENALTY,
+      streamer, tokenizer_encode_kwargs: { enable_thinking: false },
+    };
+    if (stopper) opts.stopping_criteria = stopper;
+    await generator(messages, opts);
+
+    const final = stripThink(raw).trim();
+    bubble.textContent = final || "(keine Antwort)";
+    if (final.length > spoken) say(final.slice(spoken));
+    if (final) history.push({ role: "user", content: text }, { role: "assistant", content: final });
+  } catch (e) {
+    bubble.textContent = "Fehler: " + (e && e.message ? e.message : e);
+    bubble.classList.add("err");
+  } finally {
+    busy = false; sendBtn.disabled = false; stopBtn.disabled = true; stopper = null;
+    setStatus("Bereit");
+    input.focus();
+  }
+}
+
+function stop() {
+  if (stopper) stopper.interrupt();
+  try { speechSynthesis.cancel(); } catch (e) {}
+}
+
+loadBtn.addEventListener("click", loadModel);
+sendBtn.addEventListener("click", send);
+stopBtn.addEventListener("click", stop);
+input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 120) + "px"; });
+</script>
+</body>
+</html>
